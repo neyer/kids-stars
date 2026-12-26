@@ -45,6 +45,44 @@ When upgrading from a version without families, `migrate` puts everything into
 one family called "Our family" (rename it in the admin site) and makes every
 existing adult a family admin.
 
+## Deploying
+
+The live site is https://stars.neyer.me. Commit to `master`, then:
+
+```bash
+./deploy.sh
+```
+
+This needs SSH access to `neyer.me`. The script:
+
+1. checks you're on a clean `master` and runs the tests
+2. pushes `master` to GitHub
+3. on the server, stops the app and backs up the database to
+   `~/kids-stars-backups/`
+4. merges `origin/master`, then runs `migrate` and `collectstatic`
+5. starts the app and checks that it answers
+
+If anything fails in steps 3 to 5 on the server, it puts the old code and
+database back and restarts the app. Backups aren't cleaned up automatically.
+
+On the server the app lives in `~/kids-stars`, runs as the systemd service
+`kids-stars`, and uses the Python in `~/venvs/personal`.
+
+**Never push from the server or reset it to `origin/master`.** It has its own
+commits with the live settings, including the secret key, that must stay off
+GitHub. It's normal for it to be "ahead of origin".
+
+The script doesn't install new Python packages or update the nginx and systemd
+config; do those by hand first. To see what the app is doing:
+
+```bash
+ssh neyer.me sudo systemctl status kids-stars
+ssh neyer.me sudo journalctl -u kids-stars -n 50
+```
+
+To undo a deploy later, prefer `git revert` and deploying again. Restoring a
+backup loses any stars added since it was made.
+
 ## Admin site
 
 The admin site covers every family, so only superusers can get in. It has its
