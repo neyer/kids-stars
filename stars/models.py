@@ -2,12 +2,51 @@ import hashlib
 import secrets
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models.functions import Lower
 from django.urls import reverse
 
 
-class Kid(models.Model):
+class Family(models.Model):
+    """Ties kids and adults together. Nobody sees anything outside their family."""
+
     name = models.CharField(max_length=100, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name_plural = "families"
+
+    def __str__(self):
+        return self.name
+
+
+class Membership(models.Model):
+    """An adult's place in a family. (Kids belong through Kid.family instead.)"""
+
+    family = models.ForeignKey(Family, on_delete=models.CASCADE, related_name="memberships")
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="membership"
+    )
+    is_admin = models.BooleanField(
+        "family admin", default=False, help_text="Can add kids to this family"
+    )
+
+    class Meta:
+        ordering = ["user__username"]
+
+    def __str__(self):
+        return f"{self.user} in {self.family}"
+
+    def clean(self):
+        if self.user_id and Kid.objects.filter(user_id=self.user_id).exists():
+            raise ValidationError({"user": "This account is a kid's login."})
+
+
+class Kid(models.Model):
+    family = models.ForeignKey(Family, on_delete=models.CASCADE, related_name="kids")
+    name = models.CharField(max_length=100)
     order = models.PositiveIntegerField(default=0)
     # Optional login for the kid. Kids can view their page and request stars,
     # but can't change balances themselves.
@@ -21,9 +60,21 @@ class Kid(models.Model):
 
     class Meta:
         ordering = ["order", "name"]
+        constraints = [
+            models.UniqueConstraint(
+                "family",
+                Lower("name"),
+                name="unique_kid_name_in_family",
+                violation_error_message="This family already has a kid with that name.",
+            )
+        ]
 
     def __str__(self):
         return self.name
+
+    def clean(self):
+        if self.user_id and Membership.objects.filter(user_id=self.user_id).exists():
+            raise ValidationError({"user": "This account belongs to an adult in a family."})
 
     def get_absolute_url(self):
         return reverse("stars:kid_detail", args=[self.pk])
@@ -44,6 +95,7 @@ class Kid(models.Model):
 
 
 class QuickAction(models.Model):
+    family = models.ForeignKey(Family, on_delete=models.CASCADE, related_name="quick_actions")
     label = models.CharField(max_length=100)
     delta = models.IntegerField()
     order = models.PositiveIntegerField(default=0)
@@ -105,8 +157,10 @@ def hash_token(key):
 
 class ApiToken(models.Model):
     """A token another app uses to call the REST API. Only a hash of the key
-    is stored; the key itself is shown once, when the token is created."""
+    is stored; the key itself is shown once, when the token is created.
+    A token only reaches the kids in its own family."""
 
+    family = models.ForeignKey(Family, on_delete=models.CASCADE, related_name="api_tokens")
     name = models.CharField(max_length=100, help_text="Which app uses this token")
     key_hash = models.CharField(max_length=64, unique=True, editable=False)
     prefix = models.CharField(max_length=8, editable=False)
@@ -125,9 +179,9 @@ class ApiToken(models.Model):
         return key
 
     @classmethod
-    def create(cls, name):
+    def create(cls, name, family):
         """Returns (token, key). The key is not recoverable afterwards."""
-        token = cls(name=name)
+        token = cls(name=name, family=family)
         key = token.set_new_key()
         token.save()
         return token, key

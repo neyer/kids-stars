@@ -4,7 +4,7 @@ from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from stars.models import Kid
+from stars.management.lookup import add_family_argument, find_kid
 
 
 class Command(BaseCommand):
@@ -14,12 +14,10 @@ class Command(BaseCommand):
         parser.add_argument("kid_name", help="Name of the kid (as stored in Kid.name)")
         parser.add_argument("username", help="Username the kid will log in with")
         parser.add_argument("--password", help="Password (prompted for if omitted)")
+        add_family_argument(parser)
 
     def handle(self, *args, **options):
-        try:
-            kid = Kid.objects.get(name__iexact=options["kid_name"])
-        except Kid.DoesNotExist:
-            raise CommandError(f"No kid named {options['kid_name']!r}.")
+        kid = find_kid(options["kid_name"], options["family"])
 
         username = options["username"]
         existing = User.objects.filter(username=username).first()

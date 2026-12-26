@@ -409,13 +409,15 @@
       <a href="{{ own_kid.get_absolute_url }}">My stars</a>
       <span>·</span>
       {% endif %}
+      {% if is_family_admin %}
+      <a href="{% url 'stars:family' %}">Family</a>
+      <span>·</span>
+      {% endif %}
       <span>{{ user.username }}</span>
       <form action="{% url 'stars:logout' %}" method="post">
         {% csrf_token %}
         <button type="submit" class="link-btn">Log out</button>
       </form>
-    {% else %}
-      <a href="{% url 'stars:login' %}?next={{ request.path }}">Log in</a>
     {% endif %}
   </div>
 </header>

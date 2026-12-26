@@ -1,7 +1,8 @@
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import BaseCommand
 from django.db import transaction
 
-from stars.models import Kid, StarTransaction
+from stars.management.lookup import add_family_argument, find_kid
+from stars.models import StarTransaction
 
 
 class Command(BaseCommand):
@@ -15,16 +16,13 @@ class Command(BaseCommand):
             default="Balance reset",
             help="Reason recorded on the adjustment transaction",
         )
+        add_family_argument(parser)
 
     def handle(self, *args, **options):
-        kid_name = options["kid_name"]
         balance = options["balance"]
         reason = options["reason"]
 
-        try:
-            kid = Kid.objects.get(name=kid_name)
-        except Kid.DoesNotExist:
-            raise CommandError(f"No kid named {kid_name!r}")
+        kid = find_kid(options["kid_name"], options["family"])
 
         with transaction.atomic():
             deleted, _ = kid.transactions.all().delete()

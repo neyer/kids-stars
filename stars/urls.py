@@ -7,6 +7,7 @@ app_name = "stars"
 
 urlpatterns = [
     path("", views.kid_list, name="kid_list"),
+    path("family/", views.family, name="family"),
     path("quick/", views.quick_tap, name="quick_tap"),
     path("kid/<int:kid_id>/tap/", views.tap, name="tap"),
     path("kid/<int:kid_id>/", views.kid_detail, name="kid_detail"),

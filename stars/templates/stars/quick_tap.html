@@ -84,7 +84,7 @@
     <button type="button" class="tap-btn plus" data-dir="add" aria-label="Add a star to {{ kid.name }}">+</button>
   </div>
   {% empty %}
-  <p class="empty">No kids yet. Add some in the admin.</p>
+  <p class="empty">No kids yet.{% if is_family_admin %} <a href="{% url 'stars:family' %}"><u>Add one</u></a>.{% endif %}</p>
   {% endfor %}
 </div>
 <p class="tap-hint">Taps within a minute of each other with the same reason are saved as one entry.</p>

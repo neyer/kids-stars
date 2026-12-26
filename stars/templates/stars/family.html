@@ -1,0 +1,49 @@
+{% extends "stars/base.html" %}
+{% block title %}{{ family.name }} · Star Tracker{% endblock %}
+{% block content %}
+<a class="back-link" href="{% url 'stars:kid_list' %}">&larr; All kids</a>
+<h2>{{ family.name }}</h2>
+
+<h3>Kids</h3>
+{% if kids %}
+<ul class="request-list">
+  {% for kid in kids %}
+  <li>
+    <span class="meta"><a href="{{ kid.get_absolute_url }}"><strong>{{ kid.name }}</strong></a></span>
+    <span class="timestamp">{% if kid.user %}logs in as {{ kid.user.username }}{% else %}no login{% endif %}</span>
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="empty">No kids yet.</p>
+{% endif %}
+
+<h3>Adults</h3>
+<ul class="request-list">
+  {% for member in members %}
+  <li>
+    <span class="meta">{{ member.user.username }}</span>
+    {% if member.is_admin %}<span class="timestamp">family admin</span>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+
+<h3>Add a kid</h3>
+<form class="manual-form" method="post">
+  {% csrf_token %}
+  {% for field in form %}{% for error in field.errors %}
+  <p style="color: var(--red); margin: 0 0 0.6rem;">{{ error }}</p>
+  {% endfor %}{% endfor %}
+  <div class="row">
+    <input type="text" name="name" maxlength="100" placeholder="Name" aria-label="Name"
+           value="{{ form.name.value|default:'' }}" required>
+  </div>
+  <p class="timestamp">Optional: a login, so they can see their stars and ask for more.</p>
+  <div class="row">
+    <input type="text" name="username" maxlength="150" placeholder="Username" aria-label="Username"
+           value="{{ form.username.value|default:'' }}" autocomplete="off" autocapitalize="none">
+    <input type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="new-password">
+    <button type="submit" class="btn">Add kid</button>
+  </div>
+</form>
+{% endblock %}

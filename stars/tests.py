@@ -3,17 +3,25 @@ from datetime import timedelta
 from io import StringIO
 
 from django.contrib.auth.models import User
-from django.core.management import call_command
-from django.test import TestCase
+from django.core.management import CommandError, call_command
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import ApiToken, Kid, QuickAction, StarRequest, StarTransaction
+from .models import ApiToken, Family, Kid, Membership, QuickAction, StarRequest, StarTransaction
+
+
+def make_adult(username, family, is_admin=False):
+    user = User.objects.create_user(username, password="pw")
+    Membership.objects.create(user=user, family=family, is_admin=is_admin)
+    return user
 
 
 class QuickTapTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create_user("parent", password="pw")
+        self.user = make_adult("parent", Family.objects.get())
         self.client.force_login(self.user)
         self.kid = Kid.objects.get(name="Allie")
         self.other = Kid.objects.get(name="Paul")
@@ -90,7 +98,7 @@ class QuickTapTests(TestCase):
 
 class KidLoginTests(TestCase):
     def setUp(self):
-        self.parent = User.objects.create_user("parent", password="pw")
+        self.parent = make_adult("parent", Family.objects.get())
         self.allie = Kid.objects.get(name="Allie")
         self.paul = Kid.objects.get(name="Paul")
         self.allie.user = User.objects.create_user("allie", password="pw")
@@ -241,7 +249,7 @@ class KidLoginTests(TestCase):
 
 class ApiTests(TestCase):
     def setUp(self):
-        self.token, self.key = ApiToken.create("test app")
+        self.token, self.key = ApiToken.create("test app", Family.objects.get())
         self.allie = Kid.objects.get(name="Allie")
 
     def api(self, method, url, body=None, key=None):
@@ -316,3 +324,253 @@ class ApiTests(TestCase):
         key = out.getvalue().strip().splitlines()[-1]
         url = reverse("stars:api_kids")
         self.assertEqual(self.api("get", url, key=key).status_code, 200)
+
+
+class FamilyTestCase(TestCase):
+    """Two families: the seeded one, and the Smiths, who also have an Allie."""
+
+    def setUp(self):
+        self.ours = Family.objects.get()
+        self.smiths = Family.objects.create(name="Smiths")
+        self.admin = make_adult("admin", self.ours, is_admin=True)
+        self.parent = make_adult("parent", self.ours)
+        self.allie = Kid.objects.get(name="Allie")
+        self.allie.user = User.objects.create_user("allie", password="pw")
+        self.allie.save()
+        self.sam = Kid.objects.create(family=self.smiths, name="Sam Smith")
+        self.other_allie = Kid.objects.create(family=self.smiths, name="Allie")
+        self.their_action = QuickAction.objects.create(
+            family=self.smiths, label="Smith chore", delta=2
+        )
+        self.their_txn = StarTransaction.objects.create(kid=self.sam, delta=7, reason="Smith secret")
+        self.their_request = StarRequest.objects.create(kid=self.sam, delta=3, reason="Smith ask")
+
+
+class LoginRequiredTests(FamilyTestCase):
+    def test_every_page_redirects_to_login(self):
+        kid = [self.allie.id]
+        pages = [
+            reverse("stars:kid_list"),
+            reverse("stars:family"),
+            reverse("stars:quick_tap"),
+            reverse("stars:request_list"),
+            reverse("stars:kid_detail", args=kid),
+            reverse("stars:kid_detail", args=[99999]),
+        ]
+        for url in pages:
+            self.assertRedirects(self.client.get(url), f"{reverse('stars:login')}?next={url}")
+        for name in ["add_stars", "tap", "request_stars"]:
+            url = reverse(f"stars:{name}", args=kid)
+            resp = self.client.post(url, {"amount": 1, "reason": "x"})
+            self.assertRedirects(resp, f"{reverse('stars:login')}?next={url}")
+        self.assertEqual(self.allie.transactions.count(), 0)
+
+    def test_login_page_reveals_nothing(self):
+        resp = self.client.get(reverse("stars:login"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, "Allie")
+        self.assertNotContains(resp, self.ours.name)
+
+    def test_account_without_family_sees_nothing(self):
+        for user in [
+            User.objects.create_user("stranger", password="pw"),
+            User.objects.create_superuser("root", password="pw"),
+        ]:
+            self.client.force_login(user)
+            for url in [
+                reverse("stars:kid_list"),
+                reverse("stars:quick_tap"),
+                reverse("stars:request_list"),
+                reverse("stars:family"),
+                reverse("stars:kid_detail", args=[self.allie.id]),
+            ]:
+                resp = self.client.get(url)
+                self.assertContains(resp, "part of a family yet", status_code=403)
+                self.assertNotContains(resp, "Allie", status_code=403)
+
+
+class FamilyIsolationTests(FamilyTestCase):
+    def test_pages_only_show_own_family(self):
+        self.client.force_login(self.admin)
+        for name in ["kid_list", "quick_tap", "request_list", "family"]:
+            resp = self.client.get(reverse(f"stars:{name}"))
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotContains(resp, "Smith")
+            self.assertNotContains(resp, 'class="badge"')
+        resp = self.client.get(reverse("stars:kid_detail", args=[self.allie.id]))
+        self.assertNotContains(resp, "Smith")
+
+    def test_other_familys_things_are_not_found(self):
+        sam, ours = self.sam.id, self.allie.id
+        our_action = self.ours.quick_actions.filter(delta__gt=0).first().id
+        gets = [("kid_detail", [sam])]
+        posts = [
+            ("add_stars", [sam]),
+            ("tap", [sam]),
+            ("quick_action", [sam, our_action]),
+            ("quick_action", [ours, self.their_action.id]),
+            ("delete_transaction", [sam, self.their_txn.id]),
+            ("delete_transaction", [ours, self.their_txn.id]),
+            ("approve_request", [self.their_request.id]),
+            ("deny_request", [self.their_request.id]),
+            ("cancel_request", [self.their_request.id]),
+            ("request_stars", [sam]),
+        ]
+        for user in [self.admin, self.allie.user]:
+            self.client.force_login(user)
+            for name, args in gets:
+                resp = self.client.get(reverse(f"stars:{name}", args=args))
+                self.assertEqual(resp.status_code, 404, name)
+            for name, args in posts:
+                resp = self.client.post(
+                    reverse(f"stars:{name}", args=args), {"amount": 1, "reason": "x"}
+                )
+                # Kids are turned away from parent actions before any lookup.
+                self.assertIn(resp.status_code, [404] if user == self.admin else [403, 404], name)
+        # A kid can't ask for stars using another family's activity either.
+        resp = self.client.post(
+            reverse("stars:request_stars", args=[ours]), {"action": self.their_action.id}
+        )
+        self.assertEqual(resp.status_code, 404)
+
+        self.their_request.refresh_from_db()
+        self.assertEqual(self.their_request.status, StarRequest.PENDING)
+        self.assertEqual(self.sam.balance, 7)
+        self.assertEqual(self.allie.balance, 0)
+        self.assertEqual(self.allie.requests.count(), 0)
+
+    def test_api_token_only_reaches_its_family(self):
+        _, key = ApiToken.create("app", self.ours)
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {key}"}
+        data = self.client.get(reverse("stars:api_kids"), **auth).json()
+        self.assertEqual([k["name"] for k in data["kids"]], ["Allie", "Paul", "Charlotte"])
+        data = self.client.get(reverse("stars:api_kid", args=["allie"]), **auth).json()
+        self.assertEqual(data["id"], self.allie.id)
+        for ref in [str(self.sam.id), "Sam Smith"]:
+            resp = self.client.get(reverse("stars:api_kid", args=[ref]), **auth)
+            self.assertEqual(resp.status_code, 404)
+            resp = self.client.post(
+                reverse("stars:api_stars", args=[ref]),
+                json.dumps({"delta": 1}),
+                content_type="application/json",
+                **auth,
+            )
+            self.assertEqual(resp.status_code, 404)
+        resp = self.client.delete(
+            reverse("stars:api_transaction", args=[self.their_txn.id]), **auth
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(self.sam.balance, 7)
+
+    def test_commands_ask_which_family_when_ambiguous(self):
+        with self.assertRaisesMessage(CommandError, "--family"):
+            call_command("reset_balance", "Allie", 5, stdout=StringIO())
+        with self.assertRaisesMessage(CommandError, "--family"):
+            call_command("create_api_token", "app", stdout=StringIO())
+        call_command("reset_balance", "Allie", 5, family="smiths", stdout=StringIO())
+        self.assertEqual((self.other_allie.balance, self.allie.balance), (5, 0))
+
+
+class AddKidTests(FamilyTestCase):
+    url = "/family/"
+
+    def add(self, **data):
+        return self.client.post(self.url, data)
+
+    def test_admin_adds_kid_to_own_family_only(self):
+        self.client.force_login(self.admin)
+        # A family in the submitted data is ignored.
+        resp = self.add(name="Zoe", family=self.smiths.id, family_id=self.smiths.id)
+        self.assertRedirects(resp, self.url)
+        zoe = Kid.objects.get(name="Zoe")
+        self.assertEqual(zoe.family, self.ours)
+        self.assertIsNone(zoe.user)
+        self.assertEqual(self.ours.kids.last(), zoe)
+
+    def test_admin_adds_kid_with_login(self):
+        self.client.force_login(self.admin)
+        self.add(name="Zoe", username="zoe", password="purple-giraffe-9")
+        self.client.logout()
+        self.assertTrue(self.client.login(username="zoe", password="purple-giraffe-9"))
+        zoe = Kid.objects.get(name="Zoe")
+        self.assertRedirects(self.client.get("/"), zoe.get_absolute_url())
+        self.assertFalse(zoe.user.is_staff)
+
+    def test_only_family_admins_can_add_kids(self):
+        for user in [self.parent, self.allie.user]:
+            self.client.force_login(user)
+            self.assertEqual(self.client.get(self.url).status_code, 403)
+            self.assertEqual(self.add(name="Zoe").status_code, 403)
+            self.assertNotContains(self.client.get("/", follow=True), 'href="/family/"')
+        self.assertFalse(Kid.objects.filter(name="Zoe").exists())
+
+    def test_validation(self):
+        self.client.force_login(self.admin)
+        kids, users = Kid.objects.count(), User.objects.count()
+        for data, error in [
+            ({"name": ""}, "required"),
+            ({"name": "allie"}, "already a kid named"),
+            ({"name": "Zoe", "username": "PARENT", "password": "purple-giraffe-9"}, "already taken"),
+            ({"name": "Zoe", "username": "zoe"}, "Choose a password"),
+            ({"name": "Zoe", "password": "purple-giraffe-9"}, "Choose a username"),
+            ({"name": "Zoe", "username": "zoe", "password": "123"}, "too short"),
+            ({"name": "Zoe", "username": "z o e", "password": "purple-giraffe-9"}, "valid username"),
+        ]:
+            self.assertContains(self.add(**data), error)
+        self.assertEqual((Kid.objects.count(), User.objects.count()), (kids, users))
+
+    def test_same_name_allowed_in_different_families(self):
+        self.client.force_login(self.admin)
+        self.assertRedirects(self.add(name="Sam Smith"), self.url)
+
+
+class AdminSiteTests(FamilyTestCase):
+    def test_anonymous_goes_to_admin_login(self):
+        resp = self.client.get("/admin/")
+        self.assertRedirects(resp, "/admin/login/?next=/admin/")
+
+    def test_only_superusers_get_in(self):
+        staff = make_adult("staff", self.ours, is_admin=True)
+        staff.is_staff = True
+        staff.save()
+        for user in [self.admin, self.allie.user, staff]:
+            self.client.force_login(user)
+            for url in ["/admin/", "/admin/stars/kid/", "/admin/stars/family/add/"]:
+                self.assertRedirects(self.client.get(url), f"/admin/login/?next={url}")
+
+    def test_staff_cannot_log_in_through_admin(self):
+        User.objects.create_user("staff", password="pw", is_staff=True)
+        self.client.post("/admin/login/", {"username": "staff", "password": "pw"})
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_superuser_can_use_admin(self):
+        User.objects.create_superuser("root", password="pw")
+        resp = self.client.post(
+            "/admin/login/?next=/admin/", {"username": "root", "password": "pw", "next": "/admin/"}
+        )
+        self.assertRedirects(resp, "/admin/")
+        for model in ["family", "kid", "quickaction", "startransaction", "starrequest", "apitoken"]:
+            self.assertEqual(self.client.get(f"/admin/stars/{model}/").status_code, 200, model)
+            self.assertEqual(self.client.get(f"/admin/stars/{model}/add/").status_code, 200, model)
+
+
+class FamilyMigrationTests(TransactionTestCase):
+    def test_existing_data_moves_into_one_family(self):
+        latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
+        executor = MigrationExecutor(connection)
+        executor.migrate([("stars", "0004_kid_logins_requests_api_tokens")])
+        old = executor.loader.project_state(
+            [("stars", "0004_kid_logins_requests_api_tokens")]
+        ).apps
+        OldUser, OldKid = old.get_model("auth", "User"), old.get_model("stars", "Kid")
+        OldUser.objects.create(username="mum")
+        OldKid.objects.create(name="Ann", user=OldUser.objects.create(username="ann"))
+        old.get_model("stars", "ApiToken").objects.create(name="app", key_hash="h", prefix="p")
+
+        MigrationExecutor(connection).migrate(latest)
+        family = Family.objects.get()
+        self.assertEqual(Kid.objects.get(name="Ann").family, family)
+        self.assertEqual(ApiToken.objects.get().family, family)
+        membership = Membership.objects.get()  # the kid's login doesn't get one
+        self.assertEqual((membership.user.username, membership.is_admin), ("mum", True))

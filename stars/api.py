@@ -2,12 +2,14 @@
 
 Every request needs an API token:  Authorization: Bearer <key>
 Create one with `python3 manage.py create_api_token "<app name>"` or in the
-admin site under "Api tokens".
+admin site under "Api tokens". A token belongs to one family, and kids in other
+families look to it as if they don't exist.
 """
 
 import json
 from functools import wraps
 
+from django.contrib.auth.decorators import login_not_required
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -23,6 +25,7 @@ def _error(status, message):
 
 
 def token_required(view):
+    @login_not_required  # the token stands in for a login
     @csrf_exempt
     @wraps(view)
     def wrapper(request, *args, **kwargs):
@@ -40,11 +43,12 @@ def token_required(view):
     return wrapper
 
 
-def _find_kid(kid_ref):
-    """Look a kid up by id, or by name (case-insensitive)."""
+def _find_kid(request, kid_ref):
+    """Look a kid up in the token's family by id, or by name (case-insensitive)."""
+    kids = Kid.objects.filter(family=request.api_token.family_id)
     if kid_ref.isdigit():
-        return Kid.objects.filter(pk=int(kid_ref)).first()
-    return Kid.objects.filter(name__iexact=kid_ref).first()
+        return kids.filter(pk=int(kid_ref)).first()
+    return kids.filter(name__iexact=kid_ref).first()
 
 
 def _kid_json(kid):
@@ -70,14 +74,15 @@ def _txn_json(txn):
 def kids(request):
     if request.method != "GET":
         return _error(405, "Use GET.")
-    return JsonResponse({"kids": [_kid_json(k) for k in Kid.objects.all()]})
+    family_kids = Kid.objects.filter(family=request.api_token.family_id)
+    return JsonResponse({"kids": [_kid_json(k) for k in family_kids]})
 
 
 @token_required
 def kid_detail(request, kid_ref):
     if request.method != "GET":
         return _error(405, "Use GET.")
-    kid = _find_kid(kid_ref)
+    kid = _find_kid(request, kid_ref)
     if kid is None:
         return _error(404, f"No kid '{kid_ref}'.")
     try:
@@ -94,7 +99,7 @@ def stars(request, kid_ref):
     """POST {"delta": 3, "reason": "..."} to add stars; a negative delta removes them."""
     if request.method != "POST":
         return _error(405, "Use POST.")
-    kid = _find_kid(kid_ref)
+    kid = _find_kid(request, kid_ref)
     if kid is None:
         return _error(404, f"No kid '{kid_ref}'.")
     try:
@@ -123,7 +128,9 @@ def transaction_detail(request, txn_id):
     """DELETE a transaction to undo it."""
     if request.method != "DELETE":
         return _error(405, "Use DELETE.")
-    txn = StarTransaction.objects.filter(pk=txn_id).first()
+    txn = StarTransaction.objects.filter(
+        pk=txn_id, kid__family=request.api_token.family_id
+    ).first()
     if txn is None:
         return _error(404, f"No transaction {txn_id}.")
     kid = txn.kid

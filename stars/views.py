@@ -9,26 +9,29 @@ from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
+from .forms import AddKidForm
 from .models import Kid, QuickAction, StarRequest, StarTransaction
-from .roles import is_parent, kid_for, parent_required
+from .roles import family_admin_required, family_required, is_parent, kid_for, parent_required
 
 # Largest number of stars a kid can ask for in one request.
 MAX_REQUEST_STARS = 100
 
 
+@family_required
 def kid_list(request):
     own_kid = kid_for(request.user)
     if own_kid is not None:
         # Kids land on their own page.
         return redirect(own_kid)
-    kids = Kid.objects.all()
+    kids = request.family.kids.all()
     return render(request, "stars/kid_list.html", {"kids": kids})
 
 
+@family_required
 def kid_detail(request, kid_id):
-    kid = get_object_or_404(Kid, pk=kid_id)
+    kid = get_object_or_404(Kid, pk=kid_id, family=request.family)
     transactions = kid.transactions.all()
-    quick_actions = QuickAction.objects.all()
+    quick_actions = request.family.quick_actions.all()
 
     celebrate = 0
     try:
@@ -44,7 +47,7 @@ def kid_detail(request, kid_id):
         "stars/kid_detail.html",
         {
             "is_own_page": is_own_page,
-            "request_actions": QuickAction.objects.filter(delta__gt=0) if is_own_page else [],
+            "request_actions": request.family.quick_actions.filter(delta__gt=0) if is_own_page else [],
             "max_request_stars": MAX_REQUEST_STARS,
             "kid_requests": (
                 kid.requests.filter(status=StarRequest.PENDING)
@@ -61,6 +64,25 @@ def kid_detail(request, kid_id):
     )
 
 
+@family_admin_required
+def family(request):
+    """Shows who is in the admin's own family, and lets them add a kid to it."""
+    form = AddKidForm(request.POST or None, family=request.family)
+    if request.method == "POST" and form.is_valid():
+        kid = form.save()
+        messages.success(request, f"Added {kid.name}.")
+        return redirect("stars:family")
+    return render(
+        request,
+        "stars/family.html",
+        {
+            "form": form,
+            "kids": request.family.kids.select_related("user"),
+            "members": request.family.memberships.select_related("user"),
+        },
+    )
+
+
 def _redirect_to_kid(kid, delta=0):
     url = reverse("stars:kid_detail", args=[kid.id])
     if delta > 0:
@@ -73,7 +95,7 @@ def _redirect_to_kid(kid, delta=0):
 @parent_required
 @require_POST
 def add_stars(request, kid_id):
-    kid = get_object_or_404(Kid, pk=kid_id)
+    kid = get_object_or_404(Kid, pk=kid_id, family=request.family)
     direction = request.POST.get("direction", "add")
     reason = request.POST.get("reason", "").strip()
 
@@ -95,8 +117,8 @@ def add_stars(request, kid_id):
 @parent_required
 @require_POST
 def quick_action(request, kid_id, action_id):
-    kid = get_object_or_404(Kid, pk=kid_id)
-    action = get_object_or_404(QuickAction, pk=action_id)
+    kid = get_object_or_404(Kid, pk=kid_id, family=request.family)
+    action = get_object_or_404(QuickAction, pk=action_id, family=request.family)
     StarTransaction.objects.create(kid=kid, delta=action.delta, reason=action.label)
     return _redirect_to_kid(kid, delta=action.delta)
 
@@ -104,7 +126,7 @@ def quick_action(request, kid_id, action_id):
 @parent_required
 @require_POST
 def delete_transaction(request, kid_id, txn_id):
-    kid = get_object_or_404(Kid, pk=kid_id)
+    kid = get_object_or_404(Kid, pk=kid_id, family=request.family)
     txn = get_object_or_404(StarTransaction, pk=txn_id, kid=kid)
     txn.delete()
     return redirect("stars:kid_detail", kid_id=kid.id)
@@ -117,7 +139,7 @@ TAP_CHUNK_WINDOW = timedelta(seconds=60)
 
 @parent_required
 def quick_tap(request):
-    return render(request, "stars/quick_tap.html", {"kids": Kid.objects.all()})
+    return render(request, "stars/quick_tap.html", {"kids": request.family.kids.all()})
 
 
 @parent_required
@@ -125,7 +147,7 @@ def quick_tap(request):
 def tap(request, kid_id):
     """Add or remove one star, merging into the kid's latest entry if that
     entry has the same reason and was touched within TAP_CHUNK_WINDOW."""
-    kid = get_object_or_404(Kid, pk=kid_id)
+    kid = get_object_or_404(Kid, pk=kid_id, family=request.family)
     step = 1 if request.POST.get("direction", "add") == "add" else -1
     reason = request.POST.get("reason", "").strip()[:255]
 
@@ -157,16 +179,19 @@ def tap(request, kid_id):
     return JsonResponse({"kid": kid.id, "balance": kid.balance, "chunk": chunk})
 
 
+@family_required
 @require_POST
 def request_stars(request, kid_id):
     """A kid asks for stars, either for a listed activity or a custom one."""
-    kid = get_object_or_404(Kid, pk=kid_id)
+    kid = get_object_or_404(Kid, pk=kid_id, family=request.family)
     if kid_for(request.user) != kid:
         return HttpResponseForbidden("You can only request stars for yourself.")
 
     action_id = request.POST.get("action")
     if action_id:
-        action = get_object_or_404(QuickAction, pk=action_id, delta__gt=0)
+        action = get_object_or_404(
+            QuickAction, pk=action_id, family=request.family, delta__gt=0
+        )
         delta, reason = action.delta, action.label
     else:
         reason = request.POST.get("reason", "").strip()[:255]
@@ -186,9 +211,12 @@ def request_stars(request, kid_id):
     return redirect(kid)
 
 
+@family_required
 @require_POST
 def cancel_request(request, request_id):
-    star_request = get_object_or_404(StarRequest, pk=request_id, status=StarRequest.PENDING)
+    star_request = get_object_or_404(
+        StarRequest, pk=request_id, kid__family=request.family, status=StarRequest.PENDING
+    )
     if kid_for(request.user) != star_request.kid:
         return HttpResponseForbidden("You can only cancel your own requests.")
     star_request.delete()
@@ -197,14 +225,15 @@ def cancel_request(request, request_id):
 
 @parent_required
 def request_list(request):
+    family_requests = StarRequest.objects.filter(kid__family=request.family)
     return render(
         request,
         "stars/requests.html",
         {
-            "pending": StarRequest.objects.filter(status=StarRequest.PENDING)
+            "pending": family_requests.filter(status=StarRequest.PENDING)
             .select_related("kid")
             .order_by("created_at"),
-            "recent": StarRequest.objects.exclude(status=StarRequest.PENDING)
+            "recent": family_requests.exclude(status=StarRequest.PENDING)
             .select_related("kid", "decided_by")
             .order_by("-decided_at")[:20],
         },
@@ -216,7 +245,10 @@ def request_list(request):
 def decide_request(request, request_id, decision):
     with transaction.atomic():
         star_request = get_object_or_404(
-            StarRequest.objects.select_for_update(), pk=request_id, status=StarRequest.PENDING
+            StarRequest.objects.select_for_update(),
+            pk=request_id,
+            kid__family=request.family,
+            status=StarRequest.PENDING,
         )
         if decision == "approve":
             star_request.status = StarRequest.APPROVED
